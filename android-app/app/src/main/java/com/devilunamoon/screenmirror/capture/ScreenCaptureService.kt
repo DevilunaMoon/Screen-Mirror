@@ -58,10 +58,11 @@ class ScreenCaptureService : Service() {
         const val EXTRA_CONTROL_PORT = "extra_control_port"
         const val EXTRA_PIN = "extra_pin"
 
-        private const val BITRATE_BPS = 6_000_000
+        private const val BITRATE_BPS = 2_500_000
         private const val FRAME_RATE = 60
         private const val I_FRAME_INTERVAL_SEC = 1
         private const val MAX_LONG_EDGE = 1280
+        private const val SOCKET_SEND_BUFFER_BYTES = 65_536
     }
 
     private val running = AtomicBoolean(false)
@@ -200,13 +201,14 @@ class ScreenCaptureService : Service() {
 
             val tcpSocket = Socket().apply {
                 tcpNoDelay = true
+                sendBufferSize = SOCKET_SEND_BUFFER_BYTES
                 connect(InetSocketAddress(host.ip, host.videoPort), 5_000)
                 soTimeout = 0
             }
             socket = tcpSocket
 
             val input = DataInputStream(tcpSocket.getInputStream())
-            val output = DataOutputStream(BufferedOutputStream(tcpSocket.getOutputStream(), 65536))
+            val output = DataOutputStream(BufferedOutputStream(tcpSocket.getOutputStream(), SOCKET_SEND_BUFFER_BYTES))
 
             // 1. Handshake: 4-byte ASCII PIN + u16 BE width + u16 BE height
             val handshake = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN)
@@ -328,9 +330,10 @@ class ScreenCaptureService : Service() {
             1.0f
         }
 
-        // H.264 encoders require even dimensions (multiple of 16 is safest across all chipsets)
-        activeWidth = ((rawW * scale).toInt() / 16).coerceAtLeast(16) * 16
-        activeHeight = ((rawH * scale).toInt() / 16).coerceAtLeast(16) * 16
+        // Round to nearest multiple of 16 to preserve exact phone aspect ratio
+        // (e.g., 1080x2460 -> 560x1280) while cutting H.264 encode/decode CPU load by >55%
+        activeWidth = (Math.round((rawW * scale) / 16.0f) * 16).coerceAtLeast(256)
+        activeHeight = (Math.round((rawH * scale) / 16.0f) * 16).coerceAtLeast(256)
         activeDpi = dpi.coerceIn(160, 640)
     }
 
@@ -346,7 +349,9 @@ class ScreenCaptureService : Service() {
             setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LATENCY, 1)
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
         }

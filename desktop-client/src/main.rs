@@ -12,10 +12,10 @@ use crossbeam_channel::bounded;
 use log::{info, warn};
 use pixels::{Pixels, SurfaceTexture};
 use tokio::sync::Notify;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{Event, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoop};
-use winit::window::WindowBuilder;
+use winit::event_loop::{ControlFlow, EventLoopBuilder};
+use winit::window::{Window, WindowBuilder};
 
 use crate::decoder::spawn_decoder_thread;
 use crate::discovery::{
@@ -27,20 +27,111 @@ use crate::network::{run_control_server, run_video_server};
 use crate::pairing_ui::{render_pairing_screen, PAIRING_HEIGHT, PAIRING_WIDTH};
 use crate::protocol::{ControlPacket, DecodedFrame, UiEvent, VideoMessage};
 
-fn compute_target_window_size(phone_w: u32, phone_h: u32) -> (u32, u32) {
+/// Computes the ideal logical window size and centered monitor position for the phone's
+/// exact aspect ratio:
+/// - Portrait (`height > width`): 82% of the active monitor's logical height
+/// - Landscape (`width > height`): 80% of the active monitor's logical width
+fn compute_monitor_fit(
+    window: &Window,
+    phone_w: u32,
+    phone_h: u32,
+) -> (LogicalSize<f64>, Option<LogicalPosition<f64>>) {
     let pw = phone_w.max(1) as f64;
     let ph = phone_h.max(1) as f64;
     let aspect = pw / ph;
 
-    // Fit comfortably on a standard 1080p laptop screen while preserving exact aspect ratio
-    if ph >= pw {
-        let target_h = 820.0_f64.min(ph);
-        let target_w = (target_h * aspect).round().max(260.0);
-        (target_w as u32, target_h as u32)
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor());
+
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(m) = monitor {
+        let sf = m.scale_factor();
+        let sz = m.size().to_logical::<f64>(sf);
+        let pos = m.position().to_logical::<f64>(sf);
+        (pos.x, pos.y, sz.width.max(640.0), sz.height.max(480.0))
     } else {
-        let target_w = 1120.0_f64.min(pw);
-        let target_h = (target_w / aspect).round().max(260.0);
-        (target_w as u32, target_h as u32)
+        (0.0, 0.0, 1920.0, 1080.0)
+    };
+
+    let (mut target_w, mut target_h) = if ph >= pw {
+        // Portrait: 82% of monitor logical height
+        let h = (mon_h * 0.82).max(320.0);
+        let w = h * aspect;
+        (w, h)
+    } else {
+        // Landscape: 80% of monitor logical width
+        let w = (mon_w * 0.80).max(320.0);
+        let h = w / aspect;
+        (w, h)
+    };
+
+    // Guard against clipping on unusually narrow or ultrawide monitors while keeping exact aspect ratio
+    let max_w = mon_w * 0.92;
+    let max_h = mon_h * 0.88;
+    if target_w > max_w {
+        target_w = max_w;
+        target_h = target_w / aspect;
+    }
+    if target_h > max_h {
+        target_h = max_h;
+        target_w = target_h * aspect;
+    }
+
+    let target_w = target_w.round().max(200.0);
+    let target_h = target_h.round().max(200.0);
+
+    let center_x = (mon_x + (mon_w - target_w) * 0.5).max(mon_x);
+    let center_y = (mon_y + (mon_h - target_h) * 0.5).max(mon_y);
+
+    (
+        LogicalSize::new(target_w, target_h),
+        Some(LogicalPosition::new(center_x, center_y)),
+    )
+}
+
+/// Unmaximizes, snaps the window to the exact phone aspect ratio, and centers it on screen.
+fn snap_window_to_phone(window: &Window, phone_w: u32, phone_h: u32) -> PhysicalSize<u32> {
+    window.set_maximized(false);
+    let (logical_size, center_pos) = compute_monitor_fit(window, phone_w, phone_h);
+    let _ = window.request_inner_size(logical_size);
+    if let Some(pos) = center_pos {
+        window.set_outer_position(pos);
+    }
+    let sf = window.scale_factor();
+    logical_size.to_physical::<u32>(sf)
+}
+
+/// Computes an aspect-ratio-locked physical window size during manual user resizing
+/// so gray/black sidebars never appear.
+fn lock_manual_resize(
+    new_w: u32,
+    new_h: u32,
+    prev_w: u32,
+    prev_h: u32,
+    content_w: u32,
+    content_h: u32,
+) -> Option<PhysicalSize<u32>> {
+    if new_w == 0 || new_h == 0 || content_w == 0 || content_h == 0 {
+        return None;
+    }
+    let aspect = content_w as f64 / content_h as f64;
+    let dw = (new_w as i64 - prev_w as i64).abs();
+    let dh = (new_h as i64 - prev_h as i64).abs();
+
+    let (locked_w, locked_h) = if dw >= dh {
+        let w = new_w.max(200);
+        let h = ((w as f64) / aspect).round().max(200.0) as u32;
+        (w, h)
+    } else {
+        let h = new_h.max(200);
+        let w = ((h as f64) * aspect).round().max(200.0) as u32;
+        (w, h)
+    };
+
+    if (locked_w as i64 - new_w as i64).abs() <= 2 && (locked_h as i64 - new_h as i64).abs() <= 2 {
+        None
+    } else {
+        Some(PhysicalSize::new(locked_w, locked_h))
     }
 }
 
@@ -53,6 +144,12 @@ fn main() {
     // Keep mDNS service registration alive for the lifetime of the app
     let _mdns_guard = start_mdns_advertiser(&pairing_info);
 
+    // Build winit event loop with user-event wakeup so decoded frames render with zero polling delay
+    let event_loop = EventLoopBuilder::<()>::with_user_event()
+        .build()
+        .expect("failed to create event loop");
+    let render_wakeup = event_loop.create_proxy();
+
     // Bounded channels:
     // - video_tx/rx: capacity 8 for NAL units (network drops stale frames if decoder lags)
     // - frame_tx/rx: capacity 1 for latest decoded RGBA frame (decoder drops stale frames if UI lags)
@@ -63,7 +160,7 @@ fn main() {
     let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
 
     // Spawn dedicated H.264 decoder thread
-    spawn_decoder_thread(video_rx, frame_tx, frame_rx.clone());
+    spawn_decoder_thread(video_rx, frame_tx, frame_rx.clone(), render_wakeup);
 
     // Spawn dedicated Tokio async networking thread
     let net_pin = pairing_info.pin.clone();
@@ -101,15 +198,13 @@ fn main() {
     // Pre-render the pairing screen RGBA image
     let pairing_rgba = render_pairing_screen(&pairing_info);
 
-    // Build GPU window via winit + pixels
-    let event_loop = EventLoop::new().expect("failed to create event loop");
     let window = WindowBuilder::new()
         .with_title(format!(
             "Screen Mirror — {} | PIN: {}",
             pairing_info.lan_ip, pairing_info.pin
         ))
         .with_inner_size(LogicalSize::new(PAIRING_WIDTH, PAIRING_HEIGHT))
-        .with_min_inner_size(LogicalSize::new(320, 320))
+        .with_min_inner_size(LogicalSize::new(200, 200))
         .build(&event_loop)
         .expect("failed to create window");
 
@@ -132,10 +227,11 @@ fn main() {
     let mut content_h = PAIRING_HEIGHT;
     let mut surface_w = initial_size.width.max(1);
     let mut surface_h = initial_size.height.max(1);
+    let mut last_snap_size: Option<PhysicalSize<u32>> = None;
     let mut peer_label = String::new();
     let mut input = InputController::new(control_tx);
 
-    let update_title = |win: &winit::window::Window,
+    let update_title = |win: &Window,
                         is_streaming: bool,
                         has_ctrl: bool,
                         peer: &str,
@@ -161,6 +257,9 @@ fn main() {
         ));
 
         match event {
+            Event::UserEvent(()) => {
+                // Woken immediately by decoder thread; AboutToWait will drain and render
+            }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     info!("Window closed; shutting down Screen Mirror");
@@ -168,11 +267,35 @@ fn main() {
                 }
                 WindowEvent::Resized(new_size) => {
                     if new_size.width > 0 && new_size.height > 0 {
+                        let prev_w = surface_w;
+                        let prev_h = surface_h;
                         surface_w = new_size.width;
                         surface_h = new_size.height;
+
                         if let Err(e) = pixels.resize_surface(surface_w, surface_h) {
                             warn!("Surface resize error: {}", e);
                         }
+
+                        // Lock aspect ratio on manual resize while streaming so sidebars never appear
+                        let is_self_snap = last_snap_size.map_or(false, |s| {
+                            (s.width as i64 - surface_w as i64).abs() <= 2
+                                && (s.height as i64 - surface_h as i64).abs() <= 2
+                        });
+                        if is_self_snap {
+                            last_snap_size = None;
+                        } else if streaming && !window.is_maximized() {
+                            if let Some(locked) = lock_manual_resize(
+                                surface_w, surface_h, prev_w, prev_h, content_w, content_h,
+                            ) {
+                                last_snap_size = Some(locked);
+                                let _ = window.request_inner_size(locked);
+                            }
+                        } else if streaming && window.is_maximized() {
+                            // Unmaximize back to exact phone aspect ratio
+                            let snapped = snap_window_to_phone(&window, content_w, content_h);
+                            last_snap_size = Some(snapped);
+                        }
+
                         window.request_redraw();
                     }
                 }
@@ -182,6 +305,10 @@ fn main() {
                         surface_w = sz.width;
                         surface_h = sz.height;
                         let _ = pixels.resize_surface(surface_w, surface_h);
+                        if streaming {
+                            let snapped = snap_window_to_phone(&window, content_w, content_h);
+                            last_snap_size = Some(snapped);
+                        }
                         window.request_redraw();
                     }
                 }
@@ -213,15 +340,27 @@ fn main() {
             Event::AboutToWait => {
                 let mut needs_redraw = false;
 
-                // Process UI status events (connect/disconnect/rotation)
+                // Process UI status events (connect / disconnect / rotation)
                 while let Ok(ui_evt) = ui_rx.try_recv() {
                     match ui_evt {
                         UiEvent::VideoConnected { width, height, peer } => {
                             streaming = true;
                             peer_label = peer;
-                            let (tw, th) = compute_target_window_size(width, height);
-                            let _ = window.request_inner_size(LogicalSize::new(tw, th));
+                            content_w = width;
+                            content_h = height;
+                            if let Err(e) = pixels.resize_buffer(content_w, content_h) {
+                                warn!("Buffer resize error ({}x{}): {}", content_w, content_h, e);
+                            }
+                            let snapped = snap_window_to_phone(&window, content_w, content_h);
+                            last_snap_size = Some(snapped);
+                            let sz = window.inner_size();
+                            if sz.width > 0 && sz.height > 0 {
+                                surface_w = sz.width;
+                                surface_h = sz.height;
+                                let _ = pixels.resize_surface(surface_w, surface_h);
+                            }
                             update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
+                            needs_redraw = true;
                         }
                         UiEvent::VideoDisconnected => {
                             streaming = false;
@@ -233,6 +372,8 @@ fn main() {
                             } else {
                                 pixels.frame_mut().copy_from_slice(&pairing_rgba);
                             }
+                            window.set_maximized(false);
+                            last_snap_size = None;
                             let _ = window.request_inner_size(LogicalSize::new(
                                 PAIRING_WIDTH,
                                 PAIRING_HEIGHT,
@@ -240,7 +381,8 @@ fn main() {
                             update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
                             needs_redraw = true;
                         }
-                        UiEvent::ControlConnected { .. } => {
+                        UiEvent::ControlConnected { peer } => {
+                            info!("Remote control active from {}", peer);
                             control_connected = true;
                             update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
                         }
@@ -251,10 +393,11 @@ fn main() {
                     }
                 }
 
-                // Drain to the freshest decoded frame (zero backlog)
+                // Drain ALL queued unread frames from the decoder channel before drawing
+                // so GPU rendering never falls behind real-time
                 let mut latest_frame: Option<DecodedFrame> = None;
-                while let Ok(f) = frame_rx.try_recv() {
-                    latest_frame = Some(f);
+                while let Ok(newer) = frame_rx.try_recv() {
+                    latest_frame = Some(newer);
                 }
 
                 if let Some(frame) = latest_frame {
@@ -265,8 +408,8 @@ fn main() {
                             if let Err(e) = pixels.resize_buffer(content_w, content_h) {
                                 warn!("Buffer resize error ({}x{}): {}", content_w, content_h, e);
                             } else {
-                                let (tw, th) = compute_target_window_size(content_w, content_h);
-                                let _ = window.request_inner_size(LogicalSize::new(tw, th));
+                                let snapped = snap_window_to_phone(&window, content_w, content_h);
+                                last_snap_size = Some(snapped);
                             }
                         }
                         let dst = pixels.frame_mut();
@@ -285,4 +428,3 @@ fn main() {
         }
     });
 }
-
