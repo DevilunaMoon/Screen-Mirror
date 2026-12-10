@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.ScreenMirror" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/brand_primary</item>
+        <item name="colorOnPrimary">@color/brand_on_primary</item>
+    </style>
+</resources>
+

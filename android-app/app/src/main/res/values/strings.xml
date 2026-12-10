@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">Screen Mirror</string>
+    <string name="accessibility_service_label">Screen Mirror Remote Control</string>
+    <string name="accessibility_service_description">Allows your paired Windows laptop to control touch gestures, scrolling, navigation buttons, and text input while mirroring.</string>
+    <string name="status_ready">Ready to Mirror</string>
+    <string name="status_connecting">Connecting to laptop…</string>
+    <string name="status_mirroring">Mirroring Active</string>
+    <string name="btn_stop_mirroring">Stop Mirroring</string>
+    <string name="btn_connect">Connect</string>
+    <string name="btn_scan_qr">Scan QR Code</string>
+    <string name="btn_enable_remote">Enable Remote Control</string>
+    <string name="remote_enabled">Remote Control: Enabled</string>
+    <string name="remote_disabled">Remote Control: Disabled (View Only)</string>
+    <string name="section_discovered">Discovered Laptops</string>
+    <string name="empty_discovered">Searching Wi-Fi &amp; Hotspot for Screen Mirror laptops…</string>
+    <string name="section_manual">Manual / QR Fallback</string>
+    <string name="hint_ip">Laptop IP (e.g. 192.168.1.42)</string>
+    <string name="hint_pin">4-Digit PIN</string>
+</resources>
+
