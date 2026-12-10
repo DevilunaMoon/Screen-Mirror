@@ -23,6 +23,7 @@ local.properties
 *.dex
 *.class
 *.jks
+!android-app/app/release-key.jks
 *.keystore
 captures/
 .externalNativeBuild/

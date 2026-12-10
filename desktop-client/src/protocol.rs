@@ -153,5 +153,8 @@ pub enum UiEvent {
     VideoDisconnected,
     ControlConnected { peer: String },
     ControlDisconnected,
+    UpdateAvailable { version: String, download_url: String },
+    UpdateStatus(String),
+    UpdateReadyToExit,
 }
 

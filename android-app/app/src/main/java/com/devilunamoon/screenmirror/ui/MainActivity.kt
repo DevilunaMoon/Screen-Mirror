@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -27,9 +29,14 @@ import com.devilunamoon.screenmirror.protocol.DiscoveredHost
 import com.devilunamoon.screenmirror.protocol.MirrorProtocol
 import com.devilunamoon.screenmirror.protocol.MirrorSessionState
 import com.devilunamoon.screenmirror.protocol.MirrorState
+import com.devilunamoon.screenmirror.updater.AppUpdater
+import com.devilunamoon.screenmirror.updater.ReleaseUpdate
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,6 +45,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostAdapter: HostAdapter
 
     private var pendingHost: DiscoveredHost? = null
+    private var pendingUpdateApk: File? = null
+    private var checkedUpdateThisSession = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -120,6 +129,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         observeState()
+        checkForAppUpdate()
     }
 
     override fun onStart() {
@@ -130,6 +140,12 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateAccessibilityBadge()
+        pendingUpdateApk?.let { apk ->
+            if (apk.exists() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
+                pendingUpdateApk = null
+                AppUpdater.launchApkInstaller(this, apk)
+            }
+        }
     }
 
     override fun onStop() {
@@ -230,6 +246,79 @@ class MainActivity : AppCompatActivity() {
             putExtra(ScreenCaptureService.EXTRA_PIN, host.pin)
         }
         ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun checkForAppUpdate() {
+        if (checkedUpdateThisSession) return
+        checkedUpdateThisSession = true
+        lifecycleScope.launch {
+            val update = AppUpdater.checkForUpdate() ?: return@launch
+            if (!isFinishing && !isDestroyed) {
+                showUpdateAvailableDialog(update)
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(update: ReleaseUpdate) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("New Version Available (${update.versionTag})")
+            .setMessage("A newer version of Screen Mirror is ready to install. Your settings and Accessibility permissions will be preserved.")
+            .setNegativeButton("Later", null)
+            .setPositiveButton("Update Now") { _, _ ->
+                downloadAndInstallUpdate(update)
+            }
+            .show()
+    }
+
+    private fun downloadAndInstallUpdate(update: ReleaseUpdate) {
+        val pad = (24 * resources.displayMetrics.density).toInt()
+        val progressBar = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            max = 100
+        }
+        val statusText = TextView(this).apply {
+            text = "Downloading ${update.versionTag}…"
+            setPadding(0, 0, 0, pad / 2)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+            addView(statusText)
+            addView(progressBar)
+        }
+
+        val progressDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Updating Screen Mirror")
+            .setView(container)
+            .setCancelable(false)
+            .show()
+
+        lifecycleScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadApk(this@MainActivity, update.downloadUrl) { pct ->
+                    progressBar.isIndeterminate = false
+                    progressBar.setProgressCompat(pct, true)
+                    statusText.text = "Downloading ${update.versionTag}… $pct%"
+                }
+                progressDialog.dismiss()
+                val launched = AppUpdater.launchApkInstaller(this@MainActivity, apkFile)
+                if (!launched) {
+                    pendingUpdateApk = apkFile
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Allow 'Install unknown apps' for Screen Mirror to finish updating",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                progressDialog.dismiss()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Update failed: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 }
 

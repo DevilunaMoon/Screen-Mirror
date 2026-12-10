@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val dynamicVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 1
+val dynamicVersionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
 android {
     namespace = "com.devilunamoon.screenmirror"
     compileSdk = 35
@@ -11,12 +14,22 @@ android {
         applicationId = "com.devilunamoon.screenmirror"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = dynamicVersionCode
+        versionName = dynamicVersionName
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = file("release-key.jks")
+            storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "screenmirror2026"
+            keyAlias = System.getenv("KEY_ALIAS") ?: "screenmirror"
+            keyPassword = System.getenv("KEY_PASSWORD") ?: "screenmirror2026"
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -36,6 +49,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 }
 
@@ -50,4 +64,3 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
-

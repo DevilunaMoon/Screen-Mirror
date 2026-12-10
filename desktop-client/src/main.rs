@@ -4,6 +4,7 @@ mod input;
 mod network;
 mod pairing_ui;
 mod protocol;
+mod updater;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +14,9 @@ use log::{info, warn};
 use pixels::{Pixels, SurfaceTexture};
 use tokio::sync::Notify;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-use winit::event::{Event, WindowEvent};
+use winit::event::{ElementState, Event, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowBuilder};
 
 use crate::decoder::spawn_decoder_thread;
@@ -138,6 +140,9 @@ fn lock_manual_resize(
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // Remove any leftover *.old binary from a previous self-update
+    updater::cleanup_old_binary();
+
     let pairing_info = build_pairing_info();
     print_console_pairing_banner(&pairing_info);
 
@@ -160,11 +165,15 @@ fn main() {
     let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
 
     // Spawn dedicated H.264 decoder thread
-    spawn_decoder_thread(video_rx, frame_tx, frame_rx.clone(), render_wakeup);
+    spawn_decoder_thread(video_rx, frame_tx, frame_rx.clone(), render_wakeup.clone());
+
+    // Spawn non-blocking GitHub Release update checker
+    updater::spawn_update_checker(ui_tx.clone(), render_wakeup.clone());
 
     // Spawn dedicated Tokio async networking thread
     let net_pin = pairing_info.pin.clone();
     let net_info = pairing_info.clone();
+    let ui_tx_net = ui_tx.clone();
     let wakeup = Arc::new(Notify::new());
     let wakeup_net = wakeup.clone();
     std::thread::Builder::new()
@@ -181,13 +190,13 @@ fn main() {
                 let video_handle = tokio::spawn(run_video_server(
                     net_pin.clone(),
                     video_tx,
-                    ui_tx.clone(),
+                    ui_tx_net.clone(),
                     wakeup_net.clone(),
                 ));
                 let control_handle = tokio::spawn(run_control_server(
                     net_pin,
                     control_rx,
-                    ui_tx,
+                    ui_tx_net,
                     wakeup_net,
                 ));
                 let _ = tokio::join!(udp_handle, video_handle, control_handle);
@@ -229,25 +238,38 @@ fn main() {
     let mut surface_h = initial_size.height.max(1);
     let mut last_snap_size: Option<PhysicalSize<u32>> = None;
     let mut peer_label = String::new();
+    let mut available_update: Option<(String, String)> = None;
+    let mut update_status: Option<String> = None;
+    let mut update_in_progress = false;
     let mut input = InputController::new(control_tx);
 
     let update_title = |win: &Window,
                         is_streaming: bool,
                         has_ctrl: bool,
                         peer: &str,
-                        info: &discovery::PairingInfo| {
-        if is_streaming {
+                        info: &discovery::PairingInfo,
+                        avail: &Option<(String, String)>,
+                        status: &Option<String>| {
+        let base = if is_streaming {
             let ctrl_badge = if has_ctrl {
                 "Remote Control ON"
             } else {
                 "View Only"
             };
-            win.set_title(&format!("Screen Mirror — {} [{}]", peer, ctrl_badge));
+            format!("Screen Mirror — {} [{}]", peer, ctrl_badge)
         } else {
+            format!("Screen Mirror — {} | PIN: {}", info.lan_ip, info.pin)
+        };
+
+        if let Some(st) = status {
+            win.set_title(&format!("{} [{}]", base, st));
+        } else if let Some((ver, _)) = avail {
             win.set_title(&format!(
-                "Screen Mirror — {} | PIN: {}",
-                info.lan_ip, info.pin
+                "{} [Update Available: {} — Press U to Update Now]",
+                base, ver
             ));
+        } else {
+            win.set_title(&base);
         }
     };
 
@@ -328,6 +350,33 @@ fn main() {
                     input.on_modifiers_changed(mods);
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
+                    // Trigger self-update when 'U' is pressed on pairing screen (or anytime when available and not streaming)
+                    if event.state == ElementState::Pressed
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyU))
+                        && !streaming
+                        && !update_in_progress
+                    {
+                        if let Some((ver, url)) = available_update.clone() {
+                            update_in_progress = true;
+                            update_status = Some(format!("Downloading {}...", ver));
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
+                            updater::spawn_self_update(
+                                ver,
+                                url,
+                                ui_tx.clone(),
+                                render_wakeup.clone(),
+                            );
+                            return;
+                        }
+                    }
                     input.on_keyboard_input(&event, streaming);
                 }
                 WindowEvent::RedrawRequested => {
@@ -359,7 +408,15 @@ fn main() {
                                 surface_h = sz.height;
                                 let _ = pixels.resize_surface(surface_w, surface_h);
                             }
-                            update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
                             needs_redraw = true;
                         }
                         UiEvent::VideoDisconnected => {
@@ -378,17 +435,69 @@ fn main() {
                                 PAIRING_WIDTH,
                                 PAIRING_HEIGHT,
                             ));
-                            update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
                             needs_redraw = true;
                         }
                         UiEvent::ControlConnected { peer } => {
                             info!("Remote control active from {}", peer);
                             control_connected = true;
-                            update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
                         }
                         UiEvent::ControlDisconnected => {
                             control_connected = false;
-                            update_title(&window, streaming, control_connected, &peer_label, &pairing_info);
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
+                        }
+                        UiEvent::UpdateAvailable { version, download_url } => {
+                            available_update = Some((version, download_url));
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
+                        }
+                        UiEvent::UpdateStatus(msg) => {
+                            update_status = Some(msg);
+                            update_title(
+                                &window,
+                                streaming,
+                                control_connected,
+                                &peer_label,
+                                &pairing_info,
+                                &available_update,
+                                &update_status,
+                            );
+                        }
+                        UiEvent::UpdateReadyToExit => {
+                            info!("Exiting old version after launching updated Screen Mirror");
+                            elwt.exit();
                         }
                     }
                 }
