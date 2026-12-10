@@ -1,0 +1,46 @@
+# Rust / Desktop Client
+/desktop-client/target/
+target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Windows installers & binaries
+*.exe
+*.msi
+*.wixobj
+*.wixpdb
+*.dll
+*.lib
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDEs & Editors
+.idea/
+*.iml
+.vscode/
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
